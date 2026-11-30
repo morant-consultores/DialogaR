@@ -516,7 +516,9 @@ resolver_brigada_en_fecha <- function(actividad, usuario_log, usuarios_cat, num_
 # actividad registrada (diálogos), se emite una advertencia clara antes de
 # excluirla — registrar diálogos contra una brigada de prueba es un error de
 # captura que no debe pasar inadvertido.
-excluir_brigadas_prueba <- function(bd_aux, bd_actividad, patron = "prueba") {
+excluir_brigadas_prueba <- function(bd_aux, bd_actividad, patron = "prueba",
+                                    usuario_log = NULL, brigadas = NULL,
+                                    num_map = NULL) {
   if (is.null(bd_aux) || !"nombre_brigada" %in% names(bd_aux)) {
     return(list(bd_aux = bd_aux, bd_actividad = bd_actividad))
   }
@@ -527,48 +529,81 @@ excluir_brigadas_prueba <- function(bd_aux, bd_actividad, patron = "prueba") {
     return(list(bd_aux = bd_aux, bd_actividad = bd_actividad))
   }
 
-  brig_prueba <- bd_aux[es_prueba, , drop = FALSE]
-  num_brigada <- dplyr::bind_rows(
-    dplyr::transmute(brig_prueba, usuario_num = vocero, nombre_brigada),
-    dplyr::transmute(brig_prueba, usuario_num = supervisor, nombre_brigada)
-  ) |>
-    dplyr::filter(!is.na(usuario_num), usuario_num != "-") |>
-    dplyr::distinct(usuario_num, .keep_all = TRUE)
+  # Con `usuario_log` y `brigadas` la actividad se excluye según la brigada que
+  # el usuario tenía EN LA FECHA del registro: quien hoy está en una brigada de
+  # prueba conserva lo que hizo antes en su brigada real. Sin ellos (llamadas
+  # antiguas) se usa la pertenencia actual, que borra todo el historial.
+  por_fecha <- !is.null(usuario_log) && !is.null(brigadas) &&
+    !is.null(bd_actividad) && all(c("fecha") %in% names(bd_actividad))
+
+  if (por_fecha) {
+    ids_prueba <- brigadas$id_brigada[
+      grepl(patron, brigadas$nombre_brigada, ignore.case = TRUE) &
+        !is.na(brigadas$nombre_brigada)
+    ]
+    # La advertencia de filas sin id_usuario_actividad ya la emite
+    # resolver_brigada_en_fecha() aguas abajo; aquí no se repite.
+    brig_en_fecha <- suppressWarnings(
+      resolver_brigada_en_fecha(
+        bd_actividad, usuario_log, usuarios_cat = NULL, num_map = num_map
+      )
+    )
+    # `resolver_brigada_en_fecha()` conserva el orden de las filas.
+    act_es_prueba <- brig_en_fecha$id_brigada %in% ids_prueba
+    act_prueba <- bd_actividad[act_es_prueba, , drop = FALSE]
+    act_prueba$nombre_brigada <- brigadas$nombre_brigada[
+      match(brig_en_fecha$id_brigada[act_es_prueba], brigadas$id_brigada)
+    ]
+  } else {
+    brig_prueba <- bd_aux[es_prueba, , drop = FALSE]
+    num_brigada <- dplyr::bind_rows(
+      dplyr::transmute(brig_prueba, usuario_num = vocero, nombre_brigada),
+      dplyr::transmute(brig_prueba, usuario_num = supervisor, nombre_brigada)
+    ) |>
+      dplyr::filter(!is.na(usuario_num), usuario_num != "-") |>
+      dplyr::distinct(usuario_num, .keep_all = TRUE)
+    act_es_prueba <- if (is.null(bd_actividad) || !"usuario_num" %in% names(bd_actividad)) {
+      logical(0)
+    } else {
+      bd_actividad$usuario_num %in% num_brigada$usuario_num
+    }
+    act_prueba <- if (length(act_es_prueba)) {
+      dplyr::inner_join(bd_actividad, num_brigada, by = "usuario_num")
+    } else {
+      NULL
+    }
+  }
 
   # Flag: actividad (diálogos) registrada contra brigadas de prueba.
-  if (!is.null(bd_actividad) && "usuario_num" %in% names(bd_actividad)) {
-    act_prueba <- bd_actividad |>
-      dplyr::inner_join(num_brigada, by = "usuario_num")
+  if (!is.null(act_prueba) && nrow(act_prueba) > 0) {
+    tiene_desglose <- "desglose" %in% names(act_prueba)
+    resumen <- act_prueba |>
+      dplyr::group_by(nombre_brigada) |>
+      dplyr::summarise(
+        registros = dplyr::n(),
+        dialogos  = if (tiene_desglose) sum(desglose == "Efectivo", na.rm = TRUE) else NA_integer_,
+        .groups   = "drop"
+      )
+    lineas <- resumen |>
+      dplyr::transmute(msg = sprintf(
+        "Brigada '%s': %d registro(s) de actividad%s — EXCLUIDA de los reportes",
+        nombre_brigada, registros,
+        if (tiene_desglose) sprintf(", %d diálogo(s) efectivo(s)", dialogos) else ""
+      )) |>
+      dplyr::pull(msg)
 
-    if (nrow(act_prueba) > 0) {
-      tiene_desglose <- "desglose" %in% names(act_prueba)
-      resumen <- act_prueba |>
-        dplyr::group_by(nombre_brigada) |>
-        dplyr::summarise(
-          registros = dplyr::n(),
-          dialogos  = if (tiene_desglose) sum(desglose == "Efectivo", na.rm = TRUE) else NA_integer_,
-          .groups   = "drop"
-        )
-      lineas <- resumen |>
-        dplyr::transmute(msg = sprintf(
-          "Brigada '%s': %d registro(s) de actividad%s — EXCLUIDA de los reportes",
-          nombre_brigada, registros,
-          if (tiene_desglose) sprintf(", %d diálogo(s) efectivo(s)", dialogos) else ""
-        )) |>
-        dplyr::pull(msg)
+    cli::cli_warn(c(
+      "!" = sprintf(
+        "%d brigada(s) de prueba con actividad registrada fueron excluidas de los reportes.",
+        nrow(resumen)
+      ),
+      " " = "Revisar por qué se registraron diálogos contra una brigada de prueba.",
+      stats::setNames(lineas, rep("*", length(lineas)))
+    ))
+  }
 
-      cli::cli_warn(c(
-        "!" = sprintf(
-          "%d brigada(s) de prueba con actividad registrada fueron excluidas de los reportes.",
-          nrow(resumen)
-        ),
-        " " = "Revisar por qué se registraron diálogos contra una brigada de prueba.",
-        stats::setNames(lineas, rep("*", length(lineas)))
-      ))
-    }
-
-    bd_actividad <- bd_actividad |>
-      dplyr::anti_join(num_brigada, by = "usuario_num")
+  if (length(act_es_prueba)) {
+    bd_actividad <- bd_actividad[!act_es_prueba, , drop = FALSE]
   }
 
   list(bd_aux = bd_aux[!es_prueba, , drop = FALSE], bd_actividad = bd_actividad)
@@ -604,6 +639,9 @@ excluir_brigadas_prueba <- function(bd_aux, bd_actividad, patron = "prueba") {
 #'   `bd_actividad` las brigadas cuyo nombre coincide con `patron_pruebas`, de modo
 #'   que no aparezcan en ningún reporte. Si alguna brigada de prueba tiene actividad
 #'   (diálogos) registrada, se emite una advertencia clara antes de excluirla.
+#'   La actividad se excluye según la brigada que el usuario tenía en la fecha del
+#'   registro: quien hoy está en una brigada de prueba conserva lo que hizo antes
+#'   en su brigada real.
 #' @param patron_pruebas Character. Expresión regular (case-insensitive) para
 #'   identificar brigadas de prueba por `nombre_brigada`. Por defecto `"prueba"`.
 #' @param incluir_productores_historicos Logical. Si `FALSE` (por defecto), el
@@ -793,7 +831,10 @@ cargar_insumos <- function(
     limpio <- excluir_brigadas_prueba(
       insumos$bd_aux,
       insumos$bd_actividad,
-      patron = patron_pruebas
+      patron = patron_pruebas,
+      usuario_log = usuario_log,
+      brigadas = brigadas_cat,
+      num_map = num_map
     )
     insumos$bd_aux       <- limpio$bd_aux
     insumos$bd_actividad <- limpio$bd_actividad

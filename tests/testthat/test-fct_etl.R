@@ -1281,6 +1281,40 @@ test_that("excluir_brigadas_prueba no advierte si la brigada de prueba no tiene 
   expect_equal(nrow(res$bd_actividad), 1L)  # actividad ajena intacta
 })
 
+test_that("excluir_brigadas_prueba conserva lo hecho antes de pasar a una brigada de prueba", {
+  # Usuario 5 ("555") trabajó en la brigada 100 hasta el 2026-11-25 y el 11-26
+  # lo movieron a la brigada de prueba 116. Solo se excluye lo posterior al cambio.
+  bd_aux <- dplyr::tibble(
+    nombre_brigada = c("06_BRIGADA NORTE", "00_PRUEBAS"),
+    vocero         = c("001", "555"),
+    supervisor     = c("002", NA_character_)
+  )
+  bd_act <- dplyr::tibble(
+    usuario_num = c("001", "555", "555", "555"),
+    fecha       = as.Date(c("2026-11-20", "2026-11-20", "2026-11-25", "2026-11-27")),
+    desglose    = "Efectivo"
+  )
+  usuario_log <- dplyr::tibble(
+    IdHistorico  = 1:3,
+    IdUsuario    = c(1L, 5L, 5L),
+    IdBrigada    = c(100L, 100L, 116L),
+    fecha_evento = as.Date(c("2026-01-01", "2026-01-01", "2026-11-26"))
+  )
+  brigadas <- dplyr::tibble(
+    id_brigada = c(100L, 116L),
+    nombre_brigada = c("06_BRIGADA NORTE", "00_PRUEBAS")
+  )
+  num_map <- dplyr::tibble(id_usuario = c(1L, 5L), num = c("001", "555"))
+
+  res <- suppressWarnings(excluir_brigadas_prueba(
+    bd_aux, bd_act, usuario_log = usuario_log, brigadas = brigadas, num_map = num_map
+  ))
+
+  expect_equal(nrow(res$bd_aux), 1L)                       # la brigada de prueba sale de la estructura
+  expect_equal(nrow(res$bd_actividad), 3L)                 # 001 + 555 del 11-20 y 11-25
+  expect_false(as.Date("2026-11-27") %in% res$bd_actividad$fecha)
+})
+
 test_that("excluir_brigadas_prueba sin coincidencias devuelve insumos intactos", {
   bd_aux <- dplyr::tibble(nombre_brigada = "06_BRIGADA NORTE", vocero = "001", supervisor = "002")
   bd_act <- dplyr::tibble(usuario_num = "001", desglose = "Efectivo")
